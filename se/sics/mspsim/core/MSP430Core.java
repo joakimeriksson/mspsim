@@ -69,6 +69,8 @@ public class MSP430Core extends Chip implements MSP430Constants {
 
   private final RegisterMonitor[] regWriteMonitors = new RegisterMonitor[16];
   private final RegisterMonitor[] regReadMonitors = new RegisterMonitor[16];
+  // Fast-path flag: true when any register monitor exists (forces slow readRegister/writeRegister)
+  public boolean hasAnyRegisterMonitor = false;
 
   // true => breakpoints can occur!
   boolean breakpointActive = true;
@@ -76,10 +78,28 @@ public class MSP430Core extends Chip implements MSP430Constants {
   public final int memory[];
   private final Flash flash;
   boolean isFlashBusy;
-  boolean isStopping = false;
+  public boolean isStopping = false;
 
   private final Memory memorySegments[];
   Memory currentSegment;
+
+  // Fast-path memory access: per-page flags indicating direct memory[] access is safe.
+  // Bypasses the polymorphic Memory segment dispatch for RAM and flash pages.
+  private final boolean[] fastReadPage;   // true if page can be read directly from memory[]
+  private final boolean[] fastWritePage;  // true if page can be written directly to memory[]
+  private boolean globalMonitorActive = false;
+
+  // Pre-decoded instruction cache: indexed by pc >> 1
+  private final DecodedInstruction[] instructionCache;
+  // Basic block cache: indexed by startPC >> 1
+  private final BasicBlock[] blockCache;
+
+  // JIT compilation: compiled block cache and execution counts
+  static final int COMPILE_THRESHOLD =
+      Integer.getInteger("mspsim.jit.threshold", 100);
+  CompiledBlock[] compiledBlockCache;
+  int[] blockExecCount;
+  BlockClassLoader jitClassLoader;
 
   public long cycles = 0;
   public long cpuCycles = 0;
@@ -101,12 +121,12 @@ public class MSP430Core extends Chip implements MSP430Constants {
   // Op/instruction represents the last executed OP / instruction
   private int op;
   public int instruction;
-  private int extWord;
+  public int extWord;
   int servicedInterrupt = -1;
   InterruptHandler servicedInterruptUnit = null;
 
   protected boolean interruptsEnabled = false;
-  protected boolean cpuOff = false;
+  public boolean cpuOff = false;
 
   // Not private since they are needed (for fast access...)
   public int dcoFrq = 2500000;
@@ -122,7 +142,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
   // Clk A can be "captured" by timers - needs to be handled close to CPU...?
 //  private int clkACaptureMode = CLKCAPTURE_NONE;
   // Other clocks too...
-  long nextEventCycles;
+  public long nextEventCycles;
   private EventQueue vTimeEventQueue = new EventQueue();
   private long nextVTimeEventCycles;
 
@@ -132,7 +152,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
   private ArrayList<Chip> chips = new ArrayList<Chip>();
 
   final ComponentRegistry registry;
-  Profiler profiler;
+  public Profiler profiler;
 
   public MSP430Core(int type, ComponentRegistry registry, MSP430Config config) {
     super("MSP430", "MSP430 Core", null);
@@ -232,6 +252,26 @@ public class MSP430Core extends Chip implements MSP430Constants {
         }
     }
 
+    // Initialize fast-path page tables for direct memory[] access
+    fastReadPage = new boolean[maxSeg];
+    fastWritePage = new boolean[maxSeg];
+    for (int i = 0; i < maxSeg; i++) {
+        Memory seg = memorySegments[i];
+        // RAMSegment and FlashSegment both read directly from memory[]
+        fastReadPage[i] = (seg instanceof RAMSegment) || (seg instanceof FlashSegment);
+        // Only RAMSegment can be written directly (flash writes need FlashSegment)
+        fastWritePage[i] = (seg instanceof RAMSegment);
+    }
+
+    // Initialize instruction and basic block caches
+    instructionCache = new DecodedInstruction[MAX_MEM >> 1];
+    blockCache = new BasicBlock[MAX_MEM >> 1];
+
+    // Initialize JIT compilation infrastructure
+    compiledBlockCache = new CompiledBlock[MAX_MEM >> 1];
+    blockExecCount = new int[MAX_MEM >> 1];
+    jitClassLoader = new BlockClassLoader(getClass().getClassLoader());
+
     this.registry = registry;
     this.config = config;
     // The CPU need to register itself as chip
@@ -278,6 +318,84 @@ public class MSP430Core extends Chip implements MSP430Constants {
     bcs.reset(0);
   }
 
+  // ---------------------------------------------------------------
+  // Fast-path memory access methods
+  //
+  // These bypass the polymorphic Memory segment dispatch by checking
+  // a per-page lookup table. For RAM and flash pages (the vast majority
+  // of accesses), this avoids two virtual method calls per access.
+  // Falls back to the normal currentSegment path for IO, RAM mirror,
+  // unmapped memory, watchpoints, and flash-busy conditions.
+  // ---------------------------------------------------------------
+
+  public final int readMem(int address, AccessMode mode, AccessType type) {
+      if (!globalMonitorActive && fastReadPage[address >> 8] && !isFlashBusy) {
+          if (mode == AccessMode.WORD) {
+              return (memory[address] & 0xff) | ((memory[address + 1] & 0xff) << 8);
+          }
+          if (mode == AccessMode.BYTE) {
+              return memory[address] & 0xff;
+          }
+          // WORD20: rare, fall through to segment dispatch
+      }
+      return currentSegment.read(address, mode, type);
+  }
+
+  public final void writeMem(int address, int data, AccessMode mode) {
+      if (!globalMonitorActive && fastWritePage[address >> 8]) {
+          if (mode == AccessMode.WORD) {
+              memory[address] = data & 0xff;
+              memory[address + 1] = (data >> 8) & 0xff;
+              invalidateInstructionCache(address);
+              return;
+          }
+          if (mode == AccessMode.BYTE) {
+              memory[address] = data & 0xff;
+              invalidateInstructionCache(address);
+              return;
+          }
+          // WORD20: rare, fall through to segment dispatch
+      }
+      currentSegment.write(address, data, mode);
+      invalidateInstructionCache(address);
+  }
+
+  private void invalidateInstructionCache(int address) {
+      if (address < MAX_MEM) {
+          int idx = address >> 1;
+          instructionCache[idx] = null;
+          blockCache[idx] = null;
+          compiledBlockCache[idx] = null;
+          blockExecCount[idx] = 0;
+          // Also invalidate neighbors for multi-word instructions
+          if (idx > 0) {
+              instructionCache[idx - 1] = null;
+              blockCache[idx - 1] = null;
+              compiledBlockCache[idx - 1] = null;
+              blockExecCount[idx - 1] = 0;
+          }
+          if (idx + 1 < instructionCache.length) {
+              instructionCache[idx + 1] = null;
+              blockCache[idx + 1] = null;
+              compiledBlockCache[idx + 1] = null;
+              blockExecCount[idx + 1] = 0;
+          }
+          if (idx > 1) {
+              blockCache[idx - 2] = null;
+              compiledBlockCache[idx - 2] = null;
+              blockExecCount[idx - 2] = 0;
+          }
+      }
+  }
+
+  public void invalidateAllCaches() {
+      Arrays.fill(instructionCache, null);
+      Arrays.fill(blockCache, null);
+      Arrays.fill(compiledBlockCache, null);
+      Arrays.fill(blockExecCount, 0);
+      jitClassLoader = new BlockClassLoader(getClass().getClassLoader());
+  }
+
   public void setIORange(int address, int range, IOUnit io) {
       if (address + range > MAX_MEM_IO) {
           throw new IllegalStateException("Outside IO memory: 0x" + Utils.hex(address, 4));
@@ -304,6 +422,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
           currentSegment = gwm = new GlobalWatchedMemory(currentSegment);
       }
       gwm.addGlobalMonitor(mon);
+      globalMonitorActive = true;
   }
 
   public synchronized void removeGlobalMonitor(MemoryMonitor mon) {
@@ -313,6 +432,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
           if (!gwm.hasGlobalMonitor()) {
               // No more monitors - switch back to normal memory
               currentSegment = gwm.getWatchedMemory();
+              globalMonitorActive = false;
           }
       }
   }
@@ -410,6 +530,9 @@ public class MSP430Core extends Chip implements MSP430Constants {
           memorySegments[seg] = wm;
       }
       wm.addWatchPoint(address, mon);
+      // Invalidate fast-path for this page since it now has a watchpoint
+      fastReadPage[seg] = false;
+      fastWritePage[seg] = false;
   }
 
   public synchronized void removeWatchPoint(int address, MemoryMonitor mon) {
@@ -431,18 +554,32 @@ public class MSP430Core extends Chip implements MSP430Constants {
 
   public synchronized void addRegisterWriteMonitor(int r, RegisterMonitor mon) {
       regWriteMonitors[r] = RegisterMonitor.Proxy.INSTANCE.add(regWriteMonitors[r], mon);
+      updateHasAnyRegisterMonitor();
   }
 
   public synchronized void removeRegisterWriteMonitor(int r, RegisterMonitor mon) {
       regWriteMonitors[r] = RegisterMonitor.Proxy.INSTANCE.remove(regWriteMonitors[r], mon);
+      updateHasAnyRegisterMonitor();
   }
 
   public synchronized void addRegisterReadMonitor(int r, RegisterMonitor mon) {
       regReadMonitors[r] = RegisterMonitor.Proxy.INSTANCE.add(regReadMonitors[r], mon);
+      updateHasAnyRegisterMonitor();
   }
 
   public synchronized void removeRegisterReadMonitor(int r, RegisterMonitor mon) {
       regReadMonitors[r] = RegisterMonitor.Proxy.INSTANCE.remove(regReadMonitors[r], mon);
+      updateHasAnyRegisterMonitor();
+  }
+
+  private void updateHasAnyRegisterMonitor() {
+      for (int i = 0; i < 16; i++) {
+          if (regWriteMonitors[i] != null || regReadMonitors[i] != null) {
+              hasAnyRegisterMonitor = true;
+              return;
+          }
+      }
+      hasAnyRegisterMonitor = false;
   }
 
   public void writeRegister(int r, int value) {
@@ -518,6 +655,16 @@ public class MSP430Core extends Chip implements MSP430Constants {
         setMode(MODE_ACTIVE);
       }
     }
+  }
+
+  /**
+   * Fast SR write for flag-only updates (C, Z, N, V - bits 0, 1, 2, 8).
+   * Skips LPM mode checks, interrupt enable checks, and register monitors.
+   * ONLY safe when the caller guarantees bits 3-7 (GIE, CPUOFF, OSCOFF,
+   * SCG0, SCG1) are unchanged from the current SR value.
+   */
+  public final void writeSRFlags(int sr) {
+      reg[SR] = sr & 0xfff;
   }
 
   public int readRegister(int r) {
@@ -619,7 +766,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
       return 1000.0 * getTime() / bcs.getMaxDCOFrequency();
   }
   
-  private void executeEvents() {
+  public void executeEvents() {
     if (cycles >= nextVTimeEventCycles) {
       if (vTimeEventQueue.eventCount == 0) {
         nextVTimeEventCycles = cycles + 10000;
@@ -758,6 +905,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
   }
 
   private void internalReset() {
+    invalidateAllCaches();
     for (int i = 0, n = interruptSource.length; i < n; i++) {
       interruptSource[i] = null;
     }
@@ -909,16 +1057,16 @@ public class MSP430Core extends Chip implements MSP430Constants {
       // Push PC and SR to stack
       // store on stack - always move 2 steps (W) even if B.
       writeRegister(SP, sp = spBefore - 2);
-      currentSegment.write(sp, pc, AccessMode.WORD);
+      writeMem(sp, pc, AccessMode.WORD);
 
       writeRegister(SP, sp = sp - 2);
-      currentSegment.write(sp, (sr & 0x0fff) | ((pc & 0xf0000) >> 4), AccessMode.WORD);
+      writeMem(sp, (sr & 0x0fff) | ((pc & 0xf0000) >> 4), AccessMode.WORD);
     }
     // Clear SR
     writeRegister(SR, 0); // sr & ~CPUOFF & ~SCG1 & ~OSCOFF);
 
     // Jump to the address specified in the interrupt vector
-    pc = currentSegment.read(0xfffe - (MAX_INTERRUPT - interruptMax) * 2, AccessMode.WORD, AccessType.READ);
+    pc = readMem(0xfffe - (MAX_INTERRUPT - interruptMax) * 2, AccessMode.WORD, AccessType.READ);
     writeRegister(PC, pc);
 
     servicedInterrupt = interruptMax;
@@ -954,6 +1102,1177 @@ public class MSP430Core extends Chip implements MSP430Constants {
       servicedInterruptUnit.interruptServiced(servicedInterrupt);
     }
     return pc;
+  }
+
+  // ---------------------------------------------------------------
+  // Pre-decoded instruction execution engine
+  // ---------------------------------------------------------------
+
+  DecodedInstruction getDecodedInstruction(int pc) {
+      int idx = pc >> 1;
+      DecodedInstruction di = instructionCache[idx];
+      if (di == null) {
+          di = InstructionDecoder.decode(memory, pc, MSP430XArch);
+          instructionCache[idx] = di;
+      }
+      return di;
+  }
+
+  /**
+   * Execute a single pre-decoded instruction. The PC must already point
+   * to this instruction. Returns the pc before execution (like emulateOP).
+   */
+  public int executeDecoded(DecodedInstruction di) throws EmulationException {
+      int pc = reg[PC];
+      int pcBefore = pc;
+
+      // Set instruction field for compatibility (e.g., disassembler checks)
+      instruction = di.instruction;
+
+      // Advance PC past the instruction — direct write, no monitor/odd check needed
+      extWord = di.extWord;
+      pc += di.sizeInBytes;
+      reg[PC] = pc;
+
+      switch (di.category) {
+      case DecodedInstruction.CAT_TWO_OP:
+          executeTwoOp(di, pc);
+          break;
+      case DecodedInstruction.CAT_JUMP:
+          executeJump(di, pc);
+          break;
+      case DecodedInstruction.CAT_SINGLE_OP:
+          executeSingleOp(di, pc);
+          break;
+      case DecodedInstruction.CAT_MSP430X:
+          executeMSP430X(di, pc);
+          break;
+      case DecodedInstruction.CAT_MSP430X_CALLA:
+          executeCALLA(di, pc);
+          break;
+      case DecodedInstruction.CAT_MSP430X_PUSHM_POPM:
+          executePUSHM_POPM(di);
+          break;
+      }
+
+      return pcBefore;
+  }
+
+  private void executeMSP430X(DecodedInstruction di, int pc) throws EmulationException {
+      int srcData = di.srcReg;
+      int dstData = di.dstReg;
+      AccessMode mode = AccessMode.WORD20;
+      boolean rrword = true;
+      int src, dst;
+      int sr;
+      boolean updateStatus = false;
+
+      switch (di.msp430xOp) {
+      case MOVA_IND:
+          writeRegister(dstData, readMem(readRegister(srcData), mode, AccessType.READ));
+          cycles += 3;
+          break;
+      case MOVA_IND_AUTOINC:
+          if (profiler != null && di.instruction == 0x0110) {
+              profiler.profileReturn(cpuCycles);
+          }
+          writeRegister(PC, pc);
+          src = readRegister(srcData);
+          dst = readMem(src, mode, AccessType.READ);
+          writeRegister(srcData, src + 4);
+          writeRegister(dstData, dst);
+          cycles += 3;
+          break;
+      case MOVA_ABS2REG:
+          src = di.srcIndexWord;
+          dst = src + (srcData << 16);
+          dst = readMem(dst, mode, AccessType.READ);
+          writeRegister(dstData, dst);
+          cycles += 4;
+          break;
+      case MOVA_INDX2REG: {
+          int index = di.srcIndexWord;
+          int indexModifier = readRegister(srcData);
+          index = convertTwoComplement16(index);
+          indexModifier = convertTwoComplement20(indexModifier);
+          writeRegister(dstData, readMem(indexModifier + index, mode, AccessType.READ));
+          cycles += 4;
+          break;
+      }
+      case MOVA_REG2ABS:
+          dst = di.srcIndexWord;
+          writeMem(dst + (dstData << 16), readRegister(srcData), mode);
+          cycles += 4;
+          break;
+      case MOVA_REG2INDX: {
+          int index = di.srcIndexWord;
+          int indexModifier = readRegister(dstData);
+          index = convertTwoComplement16(index);
+          indexModifier = convertTwoComplement20(indexModifier);
+          writeMem(indexModifier + index, readRegister(srcData), mode);
+          cycles += 4;
+          break;
+      }
+      case MOVA_IMM2REG:
+          src = di.srcIndexWord;
+          dst = src + (srcData << 16);
+          dst &= 0xfffff;
+          writeRegister(dstData, dst);
+          cycles += 2;
+          break;
+      case ADDA_IMM: {
+          int immData = di.srcIndexWord + (srcData << 16);
+          int dstArg = readRegister(dstData);
+          dst = dstArg + immData;
+          sr = StatusRegister.updateSR(reg[SR], immData, dstArg, dst);
+          writeSRFlags(sr);
+          dst &= 0xfffff;
+          writeRegister(dstData, dst);
+          cycles += 3;
+          break;
+      }
+      case CMPA_IMM: {
+          int immData = di.srcIndexWord + (srcData << 16);
+          sr = reg[SR];
+          int destRegValue = readRegister(dstData);
+          sr &= ~(NEGATIVE | ZERO | CARRY | OVERFLOW);
+          if (destRegValue >= immData) sr |= CARRY;
+          if (destRegValue < immData) sr |= NEGATIVE;
+          if (destRegValue == immData) sr |= ZERO;
+          int cmpTmp = destRegValue - immData;
+          int b = 0x80000;
+          if (((destRegValue ^ cmpTmp) & b) == 0 && (((destRegValue ^ immData) & b) != 0)) {
+              sr |= OVERFLOW;
+          }
+          writeSRFlags(sr);
+          cycles += 3;
+          break;
+      }
+      case SUBA_IMM: {
+          int immData = di.srcIndexWord + (srcData << 16);
+          dst = readRegister(dstData) - immData;
+          writeRegister(dstData, dst);
+          cycles += 3;
+          break;
+      }
+      case MOVA_REG:
+          cycles += 1;
+          writeRegister(dstData, readRegisterCG(srcData, 0));
+          break;
+      case CMPA_REG: {
+          sr = reg[SR];
+          sr &= ~(NEGATIVE | ZERO | CARRY | OVERFLOW);
+          int destRegValue = readRegister(dstData);
+          int srcRegValue = readRegisterCG(srcData, 0);
+          if (destRegValue >= srcRegValue) sr |= CARRY;
+          if (destRegValue < srcRegValue) sr |= NEGATIVE;
+          if (destRegValue == srcRegValue) sr |= ZERO;
+          int cmpTmp = destRegValue - srcRegValue;
+          int b = 0x80000;
+          if (((destRegValue ^ cmpTmp) & b) == 0 && (((destRegValue ^ srcRegValue) & b) != 0)) {
+              sr |= OVERFLOW;
+          }
+          writeSRFlags(sr);
+          cycles += 1;
+          break;
+      }
+      case ADDA_REG:
+          dst = readRegister(dstData) + readRegisterCG(srcData, 2);
+          writeRegister(dstData, dst);
+          sr = StatusRegister.updateSR(reg[SR], readRegisterCG(srcData, 2), dstData, dst);
+          writeSRFlags(sr);
+          cycles += 1;
+          break;
+      case SUBA_REG:
+          dst = readRegister(dstData) - readRegisterCG(srcData, 2);
+          writeRegister(dstData, dst);
+          cycles += 1;
+          break;
+      case RRXX_ADDR:
+          rrword = false;
+          // fall through
+      case RRXX_WORD: {
+          int count = di.rrCount;
+          dst = readRegister(dstData);
+          sr = readRegister(SR);
+          int nxtCarry = 0;
+          int carry = (sr & CARRY) > 0 ? 1 : 0;
+          if (rrword) {
+              mode = AccessMode.WORD;
+              dst = dst & 0xffff;
+          }
+          cycles += 1 + count;
+          switch (di.instruction & RRMASK) {
+          case RRCM: {
+              int dst_low = dst & ((1 << count) - 1);
+              nxtCarry = (dst & (1 << (count + 1))) > 0 ? CARRY : 0;
+              dst = dst >> (count);
+              if (rrword) {
+                  dst |= (dst_low << (17 - count)) | (carry << (16 - count));
+              } else {
+                  dst |= (dst_low << (21 - count)) | (carry << (20 - count));
+              }
+              break;
+          }
+          case RRAM:
+              if ((dst & (rrword ? 0x8000 : 0x80000)) > 0) {
+                  dst = dst | (rrword ? 0xf8000 : 0xf80000);
+              }
+              dst = dst >> (count - 1);
+              nxtCarry = (dst & 1) > 0 ? CARRY : 0;
+              dst = dst >> 1;
+              break;
+          case RLAM:
+              dst = dst << (count - 1);
+              nxtCarry = (dst & (rrword ? 0x8000 : 0x80000)) > 0 ? CARRY : 0;
+              dst = dst << 1;
+              break;
+          case RRUM:
+              dst = dst >> (count - 1);
+              nxtCarry = (dst & 1) > 0 ? CARRY : 0;
+              dst = dst >> 1;
+              break;
+          }
+          writeSRFlags((sr & ~(CARRY | OVERFLOW)) | nxtCarry);
+          dst = dst & (rrword ? 0xffff : 0xfffff);
+          writeRegister(dstData, dst);
+          break;
+      }
+      default:
+          System.out.println("MSP430X instruction not yet supported: " +
+                  Utils.hex16(di.instruction) + " op " + Utils.hex16(di.msp430xOp));
+          throw new EmulationException("Found unsupported MSP430X instruction " +
+                  Utils.hex16(di.instruction) + " op " + Utils.hex16(di.msp430xOp));
+      }
+  }
+
+  private void executeCALLA(DecodedInstruction di, int pc) throws EmulationException {
+      int dstRegister = di.dstReg;
+      int dst = -1;
+      int sp;
+
+      switch (di.callaOp) {
+      case CALLA_REG:
+          sp = readRegister(SP) - 2;
+          writeRegister(SP, sp);
+          dst = readRegister(dstRegister);
+          cycles += 5;
+          break;
+      case CALLA_INDEX: {
+          sp = readRegister(SP) - 2;
+          writeRegister(SP, sp);
+          dst = readRegister(dstRegister);
+          int index = di.srcIndexWord;
+          index = convertTwoComplement16(index);
+          dst += index;
+          dst &= 0xfffff;
+          dst = readMem(dst, AccessMode.WORD20, AccessType.READ);
+          cycles += 5;
+          break;
+      }
+      case CALLA_IMM:
+          sp = readRegister(SP) - 2;
+          writeRegister(SP, sp);
+          dst = (dstRegister << 16) | di.srcIndexWord;
+          cycles += 5;
+          break;
+      case CALLA_IND:
+          sp = readRegister(SP) - 2;
+          writeRegister(SP, sp);
+          int dstAddress = readRegister(dstRegister);
+          dst = readMem(dstAddress, AccessMode.WORD20, AccessType.READ);
+          cycles += 5;
+          break;
+      case CALLA_ABS:
+          sp = readRegister(SP) - 2;
+          writeRegister(SP, sp);
+          dst = (dstRegister << 16) | di.srcIndexWord;
+          dst = readMem(dst, AccessMode.WORD20, AccessType.READ);
+          cycles += 7;
+          break;
+      default:
+          throw new EmulationException("CALLA: mode not implemented "
+                  + Utils.hex16(di.instruction) + " => " + Utils.hex16(di.callaOp));
+      }
+
+      if (dst != -1) {
+          sp = readRegister(SP);
+          writeMem(sp, (pc >> 16) & 0xf, AccessMode.WORD);
+          sp = sp - 2;
+          writeMem(sp, pc & 0xffff, AccessMode.WORD);
+          writeRegister(SP, sp);
+          writeRegister(PC, dst);
+          if (profiler != null) {
+              profileCall(dst, pc);
+          }
+      }
+  }
+
+  private void executePUSHM_POPM(DecodedInstruction di) throws EmulationException {
+      int sp = readRegister(SP);
+      int n = di.pushmPopmN;
+      int regNo = di.pushmPopmReg;
+      AccessMode type = di.pushmPopmIsA ? AccessMode.WORD20 : AccessMode.WORD;
+      int size = di.pushmPopmIsA ? 4 : 2;
+      int opCheck = di.operation;
+
+      if (opCheck == PUSHM_A || opCheck == PUSHM_W) {
+          if (di.pushmPopmIsA) cycles += 2;
+          for (int i = 0; i < n; i++) {
+              sp -= size;
+              cycles += 2;
+              writeMem(sp, this.reg[regNo], type);
+              regNo--;
+              if (regNo < 0) regNo = 15;
+          }
+          writeRegister(SP, sp);
+      } else {
+          // POPM
+          if (di.pushmPopmIsA) cycles += 2;
+          for (int i = 0; i < n; i++) {
+              cycles += 2;
+              this.reg[regNo] = readMem(sp, type, AccessType.READ);
+              regNo++;
+              sp += size;
+              if (regNo > 15) regNo = 0;
+          }
+          writeRegister(SP, sp);
+      }
+  }
+
+  private void executeSingleOp(DecodedInstruction di, int pc) throws EmulationException {
+      int dstRegister = di.dstReg;
+      int ad = di.srcMode; // ad stored in srcMode for single-op
+      int singleOp = di.operation;
+      AccessMode mode = di.accessMode;
+      int extDst = di.extDst;
+      boolean dstRegMode = di.dstRegMode;
+      boolean updateStatus = true;
+      boolean write = false;
+      int dst = -1;
+      int dstAddress = -1;
+      int sr;
+      int sp;
+
+      if (singleOp == PUSH || singleOp == CALL) {
+          sp = readRegister(SP) - 2;
+          writeRegister(SP, sp);
+      } else {
+          sp = readRegister(SP);
+      }
+
+      // Resolve destination
+      if ((dstRegister == CG1 && ad > AM_INDEX) || dstRegister == CG2) {
+          dstRegMode = true;
+          cycles++;
+      } else {
+          switch (ad) {
+          case AM_REG:
+              dstRegMode = true;
+              cycles++;
+              break;
+          case AM_INDEX: {
+              int rval = readRegisterCG(dstRegister, ad);
+              if (extWord != 0) {
+                  dstAddress = di.dstIndexWord;
+                  dstAddress += extDst;
+                  dstAddress += rval;
+                  dstAddress &= 0xfffff;
+              } else {
+                  if (rval <= 0xffff) {
+                      dstAddress = convertTwoComplement16(di.dstIndexWord);
+                      dstAddress += rval;
+                      dstAddress &= 0xffff;
+                  } else {
+                      dstAddress = convertTwoComplement16(di.dstIndexWord);
+                      dstAddress += rval;
+                      dstAddress &= 0xfffff;
+                  }
+              }
+              cycles += 4;
+              break;
+          }
+          case AM_IND_REG:
+              dstAddress = readRegister(dstRegister) + extDst;
+              cycles += 3;
+              break;
+          case AM_IND_AUTOINC:
+              if (dstRegister == PC) {
+                  dstAddress = -1; // handled via dstIndexWord
+                  dst = di.dstIndexWord;
+                  if (mode != AccessMode.BYTE) {
+                      // word read already done at decode time
+                  }
+                  dst += extDst;
+              } else {
+                  dstAddress = readRegister(dstRegister) + extDst;
+                  writeRegister(dstRegister, dstAddress + mode.bytes);
+              }
+              cycles += 3;
+              break;
+          }
+      }
+
+      // Perform the read
+      int repeats = 1;
+      boolean zeroCarry = false;
+      int ext3_0 = di.extRepeatCount;
+      if (dstRegMode) {
+          dst = readRegisterCG(dstRegister, ad);
+          dst &= mode.mask;
+          if (di.extRepeatsInDstReg) {
+              repeats = 1 + readRegister(ext3_0);
+          } else {
+              repeats = 1 + ext3_0;
+          }
+          zeroCarry = di.extZeroCarry;
+      } else if (dst == -1) {
+          dst = readMem(dstAddress, mode, AccessType.READ);
+      }
+
+      int nxtCarry = 0;
+      while (repeats-- > 0) {
+          sr = readRegister(SR);
+          if (repeats >= 0) {
+              if (zeroCarry) {
+                  sr = sr & ~CARRY;
+              }
+          }
+          switch (singleOp) {
+          case RRC:
+              nxtCarry = (dst & 1) > 0 ? CARRY : 0;
+              dst = dst >> 1;
+              dst |= (sr & CARRY) > 0 ? mode.msb : 0;
+              write = true;
+              writeSRFlags((sr & ~(CARRY | OVERFLOW)) | nxtCarry);
+              break;
+          case SWPB:
+              int tmp = dst;
+              dst = ((tmp >> 8) & 0xff) + ((tmp << 8) & 0xff00);
+              write = true;
+              updateStatus = false;
+              break;
+          case RRA:
+              nxtCarry = (dst & 1) > 0 ? CARRY : 0;
+              dst = (dst & mode.msb) | dst >> 1;
+              write = true;
+              writeSRFlags((sr & ~(CARRY | OVERFLOW)) | nxtCarry);
+              break;
+          case SXT:
+              dst = (dst & 0x80) > 0 ? dst | 0xfff00 : dst & 0x7f;
+              write = true;
+              sr = sr & ~(CARRY | OVERFLOW);
+              if (dst != 0) {
+                  sr |= CARRY;
+              }
+              writeSRFlags(sr);
+              break;
+          case PUSH:
+              if (mode == AccessMode.WORD20) {
+                  sp = readRegister(SP) - 2;
+                  writeRegister(SP, sp);
+              }
+              writeMem(sp, dst, mode);
+              cycles += (ad == AM_REG || ad == AM_IND_AUTOINC) ? 2 : 1;
+              write = false;
+              updateStatus = false;
+              break;
+          case CALL:
+              pc = readRegister(PC);
+              writeMem(sp, pc, AccessMode.WORD);
+              writeRegister(PC, dst);
+              cycles += (ad == AM_REG) ? 3 : (ad == AM_IND_AUTOINC) ? 2 : 1;
+              if (profiler != null) {
+                  profileCall(dst, pc);
+              }
+              write = false;
+              updateStatus = false;
+              break;
+          case RETI:
+              servicedInterrupt = -1;
+              sp = readRegister(SP);
+              sr = readMem(sp, AccessMode.WORD, AccessType.READ);
+              writeRegister(SR, sr & 0x0fff); // Full SR write — restores GIE/CPUOFF
+              sp = sp + 2;
+              writeRegister(PC, readMem(sp, AccessMode.WORD, AccessType.READ) | (sr & 0xf000) << 4);
+              sp = sp + 2;
+              writeRegister(SP, sp);
+              write = false;
+              updateStatus = false;
+              cycles += 4;
+              if (debugInterrupts) {
+                  System.out.println("### RETI at " + pc + " => " + reg[PC] + " SP after: " + reg[SP]);
+              }
+              if (profiler != null) {
+                  profiler.profileRETI(cycles);
+              }
+              handlePendingInterrupts();
+              break;
+          default:
+              System.out.println("Error: Not implemented instruction:" + Utils.hex16(di.instruction));
+          }
+          if (repeats > 0) {
+              dst &= mode.mask;
+          }
+      }
+
+      // Writeback
+      dst &= mode.mask;
+      if (write) {
+          if (dstRegMode) {
+              writeRegister(dstRegister, dst);
+          } else {
+              writeMem(dstAddress, dst, mode);
+          }
+      }
+      if (updateStatus) {
+          sr = reg[SR];
+          sr = (sr & ~(ZERO | NEGATIVE)) |
+                  ((dst == 0) ? ZERO : 0) | ((dst & mode.msb) > 0 ? NEGATIVE : 0);
+          writeSRFlags(sr);
+      }
+  }
+
+  private void executeJump(DecodedInstruction di, int pc) {
+      cycles += 2;
+      int sr = reg[SR];
+      boolean jump;
+      switch (di.jmpCondition) {
+      case JNE: jump = (sr & ZERO) == 0; break;
+      case JEQ: jump = (sr & ZERO) > 0; break;
+      case JNC: jump = (sr & CARRY) == 0; break;
+      case JC:  jump = (sr & CARRY) > 0; break;
+      case JN:  jump = (sr & NEGATIVE) > 0; break;
+      case JGE: jump = (sr & NEGATIVE) > 0 == (sr & OVERFLOW) > 0; break;
+      case JL:  jump = (sr & NEGATIVE) > 0 != (sr & OVERFLOW) > 0; break;
+      case JMP: jump = true; break;
+      default:
+          logw(WarningType.EMULATION_ERROR, "Not implemented instruction: #" + Utils.binary16(di.instruction));
+          return;
+      }
+      if (jump) {
+          reg[PC] = pc + di.jmpOffset;
+      }
+  }
+
+  /**
+   * Specialized fast path for register-to-register (or CG-to-register) two-op
+   * instructions with no extension word. Covers ~70% of two-op instructions in
+   * typical firmware. Uses direct reg[] access and writeSRFlags() to bypass all
+   * monitor checks and SR side-effect processing.
+   *
+   * Preconditions (checked by caller):
+   * - dstRegMode == true
+   * - extWord == 0
+   * - srcMode == AM_REG || srcIsCG
+   * - dstReg != PC && dstReg != SR
+   */
+  private void executeTwoOpRegDirect(DecodedInstruction di) throws EmulationException {
+      final int op = di.operation;
+      final int mask = di.accessMode.mask;
+      final int msb = di.accessMode.msb;
+      final int dstReg_idx = di.dstReg;
+
+      // Resolve source
+      int src;
+      if (di.srcIsCG) {
+          src = di.cgValue;
+      } else {
+          src = reg[di.srcReg] & mask;
+      }
+
+      cycles++;
+      // Additional cycle if dstReg == PC (excluded by precondition, but kept for safety)
+
+      int sr = reg[SR];
+      int dst;
+
+      switch (op) {
+      case MOV:
+          reg[dstReg_idx] = src & mask;
+          if (di.instruction == RETURN && profiler != null) {
+              profiler.profileReturn(cpuCycles);
+          }
+          return;
+
+      case ADD: {
+          dst = (reg[dstReg_idx] & mask) + src;
+          sr &= ~(OVERFLOW | CARRY);
+          if (dst > mask) sr |= CARRY;
+          // Overflow: same-sign operands produce different-sign result
+          int signCheck = ((reg[dstReg_idx] & mask) ^ src) & msb;
+          if (signCheck == 0 && ((src ^ dst) & msb) != 0) sr |= OVERFLOW;
+          dst &= mask;
+          // Update Z, N
+          sr = (sr & ~(ZERO | NEGATIVE)) | ((dst == 0) ? ZERO : 0) | ((dst & msb) != 0 ? NEGATIVE : 0);
+          writeSRFlags(sr);
+          reg[dstReg_idx] = dst;
+          return;
+      }
+
+      case SUB: {
+          int origDst = reg[dstReg_idx] & mask;
+          int notSrc = (src ^ 0xffff) & mask;  // one's complement for SUB
+          dst = origDst + notSrc + 1;
+          sr &= ~(OVERFLOW | CARRY);
+          if (dst > mask) sr |= CARRY;
+          int signCheck = (origDst ^ notSrc) & msb;
+          if (signCheck == 0 && ((notSrc ^ dst) & msb) != 0) sr |= OVERFLOW;
+          dst &= mask;
+          sr = (sr & ~(ZERO | NEGATIVE)) | ((dst == 0) ? ZERO : 0) | ((dst & msb) != 0 ? NEGATIVE : 0);
+          writeSRFlags(sr);
+          reg[dstReg_idx] = dst;
+          return;
+      }
+
+      case ADDC: {
+          int carry = (sr & CARRY) > 0 ? 1 : 0;
+          dst = (reg[dstReg_idx] & mask) + src + carry;
+          sr &= ~(OVERFLOW | CARRY);
+          if (dst > mask) sr |= CARRY;
+          int signCheck = ((reg[dstReg_idx] & mask) ^ src) & msb;
+          if (signCheck == 0 && ((src ^ dst) & msb) != 0) sr |= OVERFLOW;
+          dst &= mask;
+          sr = (sr & ~(ZERO | NEGATIVE)) | ((dst == 0) ? ZERO : 0) | ((dst & msb) != 0 ? NEGATIVE : 0);
+          writeSRFlags(sr);
+          reg[dstReg_idx] = dst;
+          return;
+      }
+
+      case SUBC: {
+          int carry = (sr & CARRY) > 0 ? 1 : 0;
+          int origDst = reg[dstReg_idx] & mask;
+          int notSrc = (src ^ 0xffff) & mask;
+          dst = origDst + notSrc + carry;
+          sr &= ~(OVERFLOW | CARRY);
+          if (dst > mask) sr |= CARRY;
+          int signCheck = (origDst ^ notSrc) & msb;
+          if (signCheck == 0 && ((notSrc ^ dst) & msb) != 0) sr |= OVERFLOW;
+          dst &= mask;
+          sr = (sr & ~(ZERO | NEGATIVE)) | ((dst == 0) ? ZERO : 0) | ((dst & msb) != 0 ? NEGATIVE : 0);
+          writeSRFlags(sr);
+          reg[dstReg_idx] = dst;
+          return;
+      }
+
+      case CMP: {
+          dst = reg[dstReg_idx] & mask;
+          sr = (sr & ~(CARRY | OVERFLOW)) | (dst >= src ? CARRY : 0);
+          int tmp = dst - src;
+          if (((src ^ tmp) & msb) == 0 && (((src ^ dst) & msb) != 0)) sr |= OVERFLOW;
+          dst = tmp & mask;
+          sr = (sr & ~(ZERO | NEGATIVE)) | ((dst == 0) ? ZERO : 0) | ((dst & msb) != 0 ? NEGATIVE : 0);
+          writeSRFlags(sr);
+          return;
+      }
+
+      case BIT: {
+          dst = src & (reg[dstReg_idx] & mask);
+          sr = (sr & ~(CARRY | OVERFLOW)) | (dst != 0 ? CARRY : 0);
+          sr = (sr & ~(ZERO | NEGATIVE)) | ((dst == 0) ? ZERO : 0) | ((dst & msb) != 0 ? NEGATIVE : 0);
+          writeSRFlags(sr);
+          return;
+      }
+
+      case BIC:
+          reg[dstReg_idx] = (~src) & (reg[dstReg_idx] & mask) & mask;
+          return;
+
+      case BIS:
+          reg[dstReg_idx] = (src | (reg[dstReg_idx] & mask)) & mask;
+          return;
+
+      case XOR: {
+          dst = src ^ (reg[dstReg_idx] & mask);
+          sr &= ~(CARRY | OVERFLOW);
+          if ((src & msb) != 0 && ((reg[dstReg_idx] & mask) & msb) != 0) sr |= OVERFLOW;
+          dst &= mask;
+          if (dst != 0) sr |= CARRY;
+          sr = (sr & ~(ZERO | NEGATIVE)) | ((dst == 0) ? ZERO : 0) | ((dst & msb) != 0 ? NEGATIVE : 0);
+          writeSRFlags(sr);
+          reg[dstReg_idx] = dst;
+          return;
+      }
+
+      case AND: {
+          dst = src & (reg[dstReg_idx] & mask);
+          sr &= ~(CARRY | OVERFLOW);
+          if (dst != 0) sr |= CARRY;
+          dst &= mask;
+          sr = (sr & ~(ZERO | NEGATIVE)) | ((dst == 0) ? ZERO : 0) | ((dst & msb) != 0 ? NEGATIVE : 0);
+          writeSRFlags(sr);
+          reg[dstReg_idx] = dst;
+          return;
+      }
+
+      case DADD:
+          dst = (reg[dstReg_idx] & mask) + src + ((sr & CARRY) > 0 ? 1 : 0);
+          dst &= mask;
+          sr = (sr & ~(ZERO | NEGATIVE)) | ((dst == 0) ? ZERO : 0) | ((dst & msb) != 0 ? NEGATIVE : 0);
+          writeSRFlags(sr);
+          reg[dstReg_idx] = dst;
+          return;
+
+      default:
+          // Fall through to general path for unrecognized operations
+          break;
+      }
+
+      // Should not reach here for any valid two-op instruction
+      String address = getAddressAsString(reg[PC]);
+      logw(WarningType.EMULATION_ERROR,
+              "DoubleOperand not implemented: op = " + Integer.toHexString(op) + " at " + address);
+      if (EXCEPTION_ON_BAD_OPERATION) {
+          throw new EmulationException("Bad operation: $" + Integer.toHexString(op) + " at $" + address);
+      }
+  }
+
+  private void executeTwoOp(DecodedInstruction di, int pc) throws EmulationException {
+      // Fast path: register-to-register (or CG-to-register) with no extensions
+      // This covers the vast majority of two-operand instructions
+      if (di.dstRegMode && di.extWord == 0
+              && (di.srcMode == AM_REG || di.srcIsCG)
+              && di.dstReg != PC && di.dstReg != SR) {
+          executeTwoOpRegDirect(di);
+          return;
+      }
+
+      int op = di.operation;
+      int srcRegister = di.srcReg;
+      int dstRegister = di.dstReg;
+      int as = di.srcMode;
+      boolean dstRegMode = di.dstRegMode;
+      AccessMode mode = di.accessMode;
+      boolean word = (mode == AccessMode.WORD);
+      boolean wordx20 = di.wordx20;
+      int extDst = di.extDst;
+      int extSrc = di.extSrc;
+      int ext3_0 = di.extRepeatCount;
+
+      int dstAddress = -1;
+      int srcAddress = -1;
+      int src = 0;
+      int dst = -1;
+      int sr;
+      int rval;
+      boolean write = false;
+      boolean updateStatus = true;
+      int repeats = 1;
+      boolean zeroCarry = false;
+
+      // Resolve source
+      if (di.srcIsCG) {
+          src = di.cgValue;
+          cycles += dstRegMode ? 1 : 4;
+      } else {
+          switch (as) {
+          case AM_REG:
+              src = readRegister(srcRegister);
+              src &= mode.mask;
+              cycles += dstRegMode ? 1 : 4;
+              if (dstRegister == PC) cycles++;
+              if (dstRegMode) {
+                  if (di.extRepeatsInDstReg) {
+                      repeats = 1 + readRegister(ext3_0);
+                  } else {
+                      repeats = 1 + ext3_0;
+                  }
+                  zeroCarry = di.extZeroCarry;
+              }
+              break;
+          case AM_INDEX: {
+              int sval = readRegisterCG(srcRegister, as);
+              if (extWord != 0) {
+                  srcAddress = di.srcIndexWord;
+                  srcAddress += extSrc;
+                  srcAddress += sval;
+                  srcAddress &= 0xfffff;
+              } else {
+                  if (sval <= 0xffff) {
+                      srcAddress = convertTwoComplement16(di.srcIndexWord);
+                      srcAddress += sval;
+                      srcAddress &= 0xffff;
+                  } else {
+                      srcAddress = convertTwoComplement16(di.srcIndexWord);
+                      srcAddress += sval;
+                      srcAddress &= 0xfffff;
+                  }
+              }
+              cycles += dstRegMode ? 3 : 6;
+              break;
+          }
+          case AM_IND_REG:
+              srcAddress = readRegister(srcRegister);
+              cycles += dstRegMode ? 2 : 5;
+              break;
+          case AM_IND_AUTOINC:
+              if (srcRegister == PC) {
+                  // Immediate mode - source was pre-read at decode
+                  if (mode == AccessMode.BYTE) {
+                      src = di.srcIndexWord & 0xff;
+                  } else {
+                      src = di.srcIndexWord;
+                  }
+                  src += extSrc;
+                  cycles += dstRegMode ? 2 : 5;
+              } else {
+                  srcAddress = readRegister(srcRegister);
+                  incRegister(srcRegister, mode.bytes);
+                  cycles += dstRegMode ? 2 : 5;
+              }
+              if (dstRegister == PC) {
+                  cycles++;
+              }
+              break;
+          }
+      }
+
+      // Resolve destination
+      if (dstRegMode) {
+          if (op != MOV) {
+              dst = readRegister(dstRegister);
+              dst &= mode.mask;
+          }
+      } else {
+          pc = readRegister(PC);
+          if (dstRegister == 2) {
+              dstAddress = di.dstIndexWord;
+              dstAddress += extDst;
+          } else {
+              rval = readRegister(dstRegister);
+              if (extWord != 0) {
+                  dstAddress = di.dstIndexWord;
+                  dstAddress += extDst;
+                  dstAddress += rval;
+                  dstAddress &= 0xfffff;
+              } else {
+                  if (rval <= 0xffff) {
+                      dstAddress = convertTwoComplement16(di.dstIndexWord);
+                      dstAddress += rval;
+                      dstAddress &= 0xffff;
+                  } else {
+                      dstAddress = convertTwoComplement16(di.dstIndexWord);
+                      dstAddress += rval;
+                      dstAddress &= 0xfffff;
+                  }
+              }
+          }
+          if (op != MOV) {
+              dst = readMem(dstAddress, mode, AccessType.READ);
+          }
+          // Original code does pc += 2; incRegister(PC, 2) here but we already set PC
+          // in the executeDecoded preamble. The dstIndexWord was pre-read at decode time.
+      }
+
+      // Read source from memory if needed
+      if (srcAddress != -1) {
+          src = readMem(srcAddress, mode, AccessType.READ);
+      }
+
+      // Execute ALU operation (with repeat loop for MSP430X)
+      while (repeats-- > 0) {
+          sr = reg[SR];
+          if (repeats >= 0 && zeroCarry) {
+              sr = sr & ~CARRY;
+          }
+
+          int tmp = 0;
+          int tmpAdd = 0;
+          switch (op) {
+          case MOV:
+              dst = src;
+              write = true;
+              updateStatus = false;
+              if (di.instruction == RETURN && profiler != null) {
+                  profiler.profileReturn(cpuCycles);
+              }
+              break;
+          case SUB:
+              tmpAdd = 1;
+              // fall through
+          case SUBC:
+              src = (src ^ 0xffff) & 0xffff;
+              // fall through
+          case ADDC:
+              if (op == ADDC || op == SUBC)
+                  tmpAdd = ((sr & CARRY) > 0) ? 1 : 0;
+              // fall through
+          case ADD:
+              sr &= ~(OVERFLOW | CARRY);
+              int b = word ? 0x8000 : (wordx20 ? 0x80000 : 0x80);
+              tmp = (src ^ dst) & b;
+              dst = dst + src + tmpAdd;
+              int b2 = word ? 0xffff : (wordx20 ? 0xfffff : 0xff);
+              if (dst > b2) {
+                  sr |= CARRY;
+              }
+              if (tmp == 0 && ((src ^ dst) & b) != 0) {
+                  sr |= OVERFLOW;
+              }
+              writeSRFlags(sr);
+              write = true;
+              break;
+          case CMP:
+              b = mode.msb;
+              sr = (sr & ~(CARRY | OVERFLOW)) | (dst >= src ? CARRY : 0);
+              tmp = (dst - src);
+              if (((src ^ tmp) & b) == 0 && (((src ^ dst) & b) != 0)) {
+                  sr |= OVERFLOW;
+              }
+              writeSRFlags(sr);
+              dst = tmp;
+              break;
+          case DADD:
+              if (DEBUG)
+                  log("DADD: Decimal add executed - result error!!!");
+              dst = dst + src + ((sr & CARRY) > 0 ? 1 : 0);
+              write = true;
+              break;
+          case BIT:
+              dst = src & dst;
+              sr = sr & ~(CARRY | OVERFLOW);
+              if (dst != 0) {
+                  sr |= CARRY;
+              }
+              writeSRFlags(sr);
+              break;
+          case BIC:
+              dst = (~src) & dst;
+              write = true;
+              updateStatus = false;
+              break;
+          case BIS:
+              dst = src | dst;
+              write = true;
+              updateStatus = false;
+              break;
+          case XOR:
+              sr = sr & ~(CARRY | OVERFLOW);
+              b = mode.msb;
+              if ((src & b) != 0 && (dst & b) != 0) {
+                  sr |= OVERFLOW;
+              }
+              dst = src ^ dst;
+              if (dst != 0) {
+                  sr |= CARRY;
+              }
+              write = true;
+              writeSRFlags(sr);
+              break;
+          case AND:
+              sr = sr & ~(CARRY | OVERFLOW);
+              dst = src & dst;
+              if (dst != 0) {
+                  sr |= CARRY;
+              }
+              write = true;
+              writeSRFlags(sr);
+              break;
+          default:
+              String address = getAddressAsString(pc);
+              logw(WarningType.EMULATION_ERROR,
+                      "DoubleOperand not implemented: op = " + Integer.toHexString(op) + " at " + address);
+              if (EXCEPTION_ON_BAD_OPERATION) {
+                  EmulationException ex = new EmulationException("Bad operation: $" + Integer.toHexString(op) + " at $" + address);
+                  ex.initCause(new Throwable("" + pc));
+                  throw ex;
+              }
+          }
+          if (repeats > 0 && srcRegister == dstRegister) {
+              src = dst;
+              src &= mode.mask;
+              dst &= mode.mask;
+          }
+      }
+
+      // Writeback
+      dst &= mode.mask;
+      if (write) {
+          if (dstRegMode) {
+              writeRegister(dstRegister, dst);
+          } else {
+              writeMem(dstAddress, dst, mode);
+          }
+      }
+      if (updateStatus) {
+          sr = reg[SR];
+          sr = (sr & ~(ZERO | NEGATIVE)) |
+                  ((dst == 0) ? ZERO : 0) | ((dst & mode.msb) > 0 ? NEGATIVE : 0);
+          writeSRFlags(sr);
+      }
+  }
+
+  // ---------------------------------------------------------------
+  // Basic block execution engine
+  // ---------------------------------------------------------------
+
+  BasicBlock getBasicBlock(int pc) {
+      int idx = pc >> 1;
+      BasicBlock block = blockCache[idx];
+      if (block == null) {
+          block = buildBasicBlock(pc);
+          blockCache[idx] = block;
+      }
+      return block;
+  }
+
+  private BasicBlock buildBasicBlock(int startPC) {
+      DecodedInstruction[] instrs = new DecodedInstruction[BasicBlock.MAX_BLOCK_SIZE];
+      int[] pcAddrs = new int[BasicBlock.MAX_BLOCK_SIZE];
+      int pc = startPC;
+      int count = 0;
+
+      while (count < BasicBlock.MAX_BLOCK_SIZE) {
+          if (pc + 1 >= MAX_MEM) break;
+          DecodedInstruction di = getDecodedInstruction(pc);
+          instrs[count] = di;
+          pcAddrs[count] = pc;
+          count++;
+          pc += di.sizeInBytes;
+
+          // Check for block terminators
+          if (di.category == DecodedInstruction.CAT_JUMP) break;
+          if (di.category == DecodedInstruction.CAT_MSP430X_CALLA) break;
+          if (di.category == DecodedInstruction.CAT_MSP430X_PUSHM_POPM) break;
+
+          if (di.category == DecodedInstruction.CAT_SINGLE_OP) {
+              int sop = di.operation;
+              if (sop == CALL || sop == RETI) break;
+              // PUSH can continue in a block
+          }
+
+          if (di.category == DecodedInstruction.CAT_TWO_OP) {
+              // MOV to PC = branch/return
+              if (di.operation == MOV && di.dstReg == PC) break;
+              // BIS/BIC to SR can change LPM mode - end block conservatively
+              if ((di.operation == BIS || di.operation == BIC) && di.dstReg == SR) break;
+              // MOV to SR changes interrupt state
+              if (di.operation == MOV && di.dstReg == SR) break;
+          }
+      }
+
+      return new BasicBlock(startPC, instrs, pcAddrs, count);
+  }
+
+  /**
+   * Execute instructions as a basic block. Returns the PC of the last
+   * executed instruction, or -1 if no instruction was executed (LPM/cpuOff).
+   * Returns -2 if stopping was requested.
+   */
+  public int runBlock(long maxCycles) throws EmulationException {
+      int pc = readRegister(PC);
+      long startCycles = cycles;
+
+      // Interrupt processing
+      if (interruptsEnabled && servicedInterrupt == -1 && interruptMax >= 0) {
+          pc = serviceInterrupt(pc);
+      }
+
+      // LPM check
+      if (cpuOff || flash.blocksCPU()) {
+          while (cycles >= nextEventCycles) {
+              executeEvents();
+          }
+          if (interruptsEnabled && interruptMax > 0) {
+              return -1;
+          }
+          if (maxCycles >= 0 && maxCycles < nextEventCycles) {
+              cycles = cycles < maxCycles ? maxCycles : cycles;
+          } else {
+              cycles = nextEventCycles;
+          }
+          return -1;
+      }
+
+      if (isStopping) {
+          return -2;
+      }
+
+      int pcIdx = pc >> 1;
+
+      // Try JIT-compiled block first
+      CompiledBlock compiled = compiledBlockCache[pcIdx];
+      if (compiled != null) {
+          int result = compiled.execute(this);
+          cpuCycles += cycles - startCycles;
+          if (result == -2) return -2;
+          if (result == 0) {
+              // Monitor guard triggered - fall through to interpreter
+          } else {
+              // Check maxCycles after compiled block
+              if (maxCycles >= 0 && cycles >= maxCycles) {
+                  return pc;
+              }
+              return result >= 0 ? pc : -1;
+          }
+      }
+
+      // Get the basic block starting at current PC
+      BasicBlock block = getBasicBlock(pc);
+
+      // Hot block detection: compile if threshold reached
+      if (compiled == null && blockExecCount[pcIdx] >= 0
+              && ++blockExecCount[pcIdx] >= COMPILE_THRESHOLD) {
+          compiled = BlockCompiler.compile(block, jitClassLoader);
+          if (compiled != null) {
+              compiledBlockCache[pcIdx] = compiled;
+              int result = compiled.execute(this);
+              cpuCycles += cycles - startCycles;
+              if (result == -2) return -2;
+              if (result != 0) {
+                  if (maxCycles >= 0 && cycles >= maxCycles) {
+                      return pc;
+                  }
+                  return result >= 0 ? pc : -1;
+              }
+              // result == 0: monitor guard, fall through to interpreter
+          } else {
+              // Block not compilable - mark to skip future attempts
+              blockExecCount[pcIdx] = Integer.MIN_VALUE;
+          }
+      }
+
+      int lastPC = -1;
+      for (int i = 0; i < block.length; i++) {
+          DecodedInstruction di = block.instructions[i];
+          int instrPC = block.pcAddresses[i];
+
+          // Verify PC hasn't been changed by a previous instruction (shouldn't happen
+          // in a well-formed block, but be safe)
+          if (i > 0 && reg[PC] != instrPC) {
+              break;
+          }
+
+          lastPC = instrPC;
+          reg[PC] = instrPC; // ensure PC is set correctly
+
+          // Check for stopping
+          if (isStopping) {
+              cpuCycles += cycles - startCycles;
+              return -2;
+          }
+
+          // Execute the pre-decoded instruction
+          executeDecoded(di);
+
+          // Event processing
+          while (cycles >= nextEventCycles) {
+              executeEvents();
+          }
+
+          // Check maxCycles
+          if (maxCycles >= 0 && cycles >= maxCycles) {
+              break;
+          }
+
+          // If cpuOff was set (e.g., by BIS to SR), stop executing
+          if (cpuOff) {
+              break;
+          }
+      }
+
+      cpuCycles += cycles - startCycles;
+      return lastPC;
   }
 
   /* returns true if any instruction was emulated - false if CpuOff */
@@ -999,7 +2318,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
     }
 
     int pcBefore = pc;
-    instruction = currentSegment.read(pc, AccessMode.WORD, AccessType.EXECUTE);
+    instruction = readMem(pc, AccessMode.WORD, AccessType.EXECUTE);
     if (isStopping) {
         // Signaled to stop the execution before performing the instruction
         return -2;
@@ -1036,7 +2355,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
 	// length mode.)
 	wordx20 = (instruction & 0x40) == 0;
 
-	instruction = currentSegment.read(pc, AccessMode.WORD, AccessType.EXECUTE);
+	instruction = readMem(pc, AccessMode.WORD, AccessType.EXECUTE);
         /*System.out.println("*** Extension word!!! " + Utils.hex16(extWord) +
                 "  read the instruction too: " + Utils.hex16(instruction) + " at " + Utils.hex16(pc - 2));*/
     } else {
@@ -1089,7 +2408,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
         // 20 bit register write
         case MOVA_IND:
         	/* Read from address in src register (20-bit?), move to destination register (=20 bit). */
-        	writeRegister(dstData, currentSegment.read(readRegister(srcData), mode, AccessType.READ));
+        	writeRegister(dstData, readMem(readRegister(srcData), mode, AccessType.READ));
         	updateStatus = false;
         	cycles += 3;
             break;
@@ -1102,7 +2421,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
             src = readRegister(srcData);
 //            System.out.println("Reading $" + getAddressAsString(src) +
 //                    " from register: " + srcData);
-            dst = currentSegment.read(src, mode, AccessType.READ);
+            dst = readMem(src, mode, AccessType.READ);
 //            System.out.println("Reading from mem: $" + getAddressAsString(dst));
             writeRegister(srcData, src + 4);
 //            System.out.println("*** Writing $" + getAddressAsString(dst) + " to reg: " + dstData);
@@ -1111,11 +2430,11 @@ public class MSP430Core extends Chip implements MSP430Constants {
 	    cycles += 3;
             break;
         case MOVA_ABS2REG:
-            src = currentSegment.read(pc, AccessMode.WORD, AccessType.READ);
+            src = readMem(pc, AccessMode.WORD, AccessType.READ);
             writeRegister(PC, pc += 2);
             dst = src + (srcData << 16);
             //System.out.println(Utils.hex20(pc) + " MOVA &ABS Reading from $" + getAddressAsString(dst) + " to reg: " + dstData);
-            dst = currentSegment.read(dst, mode,  AccessType.READ);
+            dst = readMem(dst, mode,  AccessType.READ);
             //System.out.println("   => $" + getAddressAsString(dst));
             writeRegister(dstData, dst);
             updateStatus = false;
@@ -1124,22 +2443,22 @@ public class MSP430Core extends Chip implements MSP430Constants {
 	case MOVA_INDX2REG:
 		/* Read data from address in memory, indexed by source
 		 * register, and place into destination register. */
-		int index = currentSegment.read(pc, AccessMode.WORD, AccessType.READ);
+		int index = readMem(pc, AccessMode.WORD, AccessType.READ);
 		int indexModifier = readRegister(srcData);
 
 		index = convertTwoComplement16(index);
 		indexModifier = convertTwoComplement20(indexModifier);
 
-		writeRegister(dstData, currentSegment.read(indexModifier + index, mode, AccessType.READ));
+		writeRegister(dstData, readMem(indexModifier + index, mode, AccessType.READ));
 		writeRegister(PC, pc += 2);
 		updateStatus = false;
 		cycles += 4;
 		break;
 
 	case MOVA_REG2ABS:
-            dst = currentSegment.read(pc, AccessMode.WORD, AccessType.READ);
+            dst = readMem(pc, AccessMode.WORD, AccessType.READ);
             writeRegister(PC, pc += 2);
-	    currentSegment.write(dst + (dstData << 16), readRegister(srcData), mode);
+	    writeMem(dst + (dstData << 16), readRegister(srcData), mode);
             updateStatus = false;
 	    cycles += 4;
             break;
@@ -1147,20 +2466,20 @@ public class MSP430Core extends Chip implements MSP430Constants {
 	case MOVA_REG2INDX:
 		/* Read data from register, write to address in memory,
 		 * indexed by source register. */
-		index = currentSegment.read(pc, AccessMode.WORD, AccessType.READ);
+		index = readMem(pc, AccessMode.WORD, AccessType.READ);
 		indexModifier = readRegister(dstData);
 
 		index = convertTwoComplement16(index);
 		indexModifier = convertTwoComplement20(indexModifier);
 
-		currentSegment.write(indexModifier + index, readRegister(srcData), mode);
+		writeMem(indexModifier + index, readRegister(srcData), mode);
 		writeRegister(PC, pc += 2);
 		updateStatus = false;
 		cycles += 4;
 		break;
 
         case MOVA_IMM2REG:
-            src = currentSegment.read(pc, AccessMode.WORD, AccessType.READ);
+            src = readMem(pc, AccessMode.WORD, AccessType.READ);
             writeRegister(PC, pc += 2);
             dst = src + (srcData << 16);
 //            System.out.println("*** Writing $" + getAddressAsString(dst) + " to reg: " + dstData);
@@ -1176,7 +2495,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
         	// the data is stored in the following word (PC + 2) and
         	// the high 4 bits in the instruction word, which we have
         	// masked out as srcData.
-        	int immData = currentSegment.read(pc, AccessMode.WORD, AccessType.READ) + (srcData << 16);
+        	int immData = readMem(pc, AccessMode.WORD, AccessType.READ) + (srcData << 16);
         	writeRegister(PC, pc += 2);
         	int dstArg = readRegister(dstData);
         	dst = dstArg + immData;
@@ -1198,7 +2517,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
 	       operand delivers a negative result, or if the subtraction of a positive source
 	       operand from a negative destination operand delivers a positive result, reset
 	       otherwise (no overflow) */
-		immData = currentSegment.read(pc, AccessMode.WORD, AccessType.READ) + (srcData << 16);
+		immData = readMem(pc, AccessMode.WORD, AccessType.READ) + (srcData << 16);
 		writeRegister(PC, pc += 2);
 		sr = readRegister(SR);
 
@@ -1228,7 +2547,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
 		break;
 	}
         case SUBA_IMM:
-            immData = currentSegment.read(pc, AccessMode.WORD, AccessType.READ) + (srcData << 16);
+            immData = readMem(pc, AccessMode.WORD, AccessType.READ) + (srcData << 16);
             writeRegister(PC, pc += 2);
 	    dst = readRegister(dstData) - immData;
 	    writeRegister(dstData, dst);
@@ -1403,7 +2722,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
 
               /* what happens if wrapping here??? */
               /* read the index which is from -15 bit - +15 bit. - so extend sign to 20-bit */
-              int index = currentSegment.read(pc, AccessMode.WORD, AccessType.READ);
+              int index = readMem(pc, AccessMode.WORD, AccessType.READ);
               index = convertTwoComplement16(index);
 
 //              System.out.println("CALLA INDX: Reg = " + Utils.hex20(dst) + " INDX: " +  index);
@@ -1412,7 +2731,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
               dst &= 0xfffff;
 
 //              System.out.println("CALLA INDX => " + Utils.hex20(dst));
-              dst = currentSegment.read(dst, AccessMode.WORD20, AccessType.READ);
+              dst = readMem(dst, AccessMode.WORD20, AccessType.READ);
 //              System.out.println("CALLA Read from INDX => " + Utils.hex20(dst));
               cycles += 5;
               pc += 2;
@@ -1422,7 +2741,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
               sp = readRegister(SP) - 2;
               writeRegister(SP, sp);
 
-              dst = (dstRegister << 16) | currentSegment.read(pc, AccessMode.WORD, AccessType.READ);
+              dst = (dstRegister << 16) | readMem(pc, AccessMode.WORD, AccessType.READ);
               pc += 2;
               cycles += 5;
               break;
@@ -1432,7 +2751,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
 
               dstAddress = readRegister(dstRegister);
               
-              dst = currentSegment.read(dstAddress, AccessMode.WORD20, AccessType.READ);
+              dst = readMem(dstAddress, AccessMode.WORD20, AccessType.READ);
               cycles += 5;
               break;
           case CALLA_ABS:
@@ -1440,8 +2759,8 @@ public class MSP430Core extends Chip implements MSP430Constants {
               writeRegister(SP, sp);
 
               /* read the address of where the address to call is */
-              dst = (dstRegister << 16) | currentSegment.read(pc, AccessMode.WORD, AccessType.READ);
-              dst = currentSegment.read(dst, AccessMode.WORD20, AccessType.READ);
+              dst = (dstRegister << 16) | readMem(pc, AccessMode.WORD, AccessType.READ);
+              dst = readMem(dst, AccessMode.WORD20, AccessType.READ);
               pc += 2;
               cycles += 7;
               break;
@@ -1466,7 +2785,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
         		  for(int i = 0; i < n; i++) {
         			  sp -= size;
         			  cycles += 2;
-        			  currentSegment.write(sp, this.reg[regNo], type);
+        			  writeMem(sp, this.reg[regNo], type);
         			  /*System.out.println("Saved reg: " + (regNo) + " was " + reg[regNo]);*/
         			  regNo--;
 
@@ -1486,7 +2805,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
 
         		  for(int i = 0; i < n; i++) {
         			  cycles += 2;
-        			  this.reg[regNo] = currentSegment.read(sp, type, AccessType.READ);
+        			  this.reg[regNo] = readMem(sp, type, AccessType.READ);
         			  regNo++;
         			  //                      System.out.println("Restored reg: " + (regNo - 1) + " to " + reg[regNo - 1]);
         			  sp += size;
@@ -1505,9 +2824,9 @@ public class MSP430Core extends Chip implements MSP430Constants {
           // store current PC on stack. (current PC points to next instr.)
           /* store 20 bits on stack (costs two words) */
           if (dst != -1) {
-              currentSegment.write(sp, (pc >> 16) & 0xf, AccessMode.WORD);
+              writeMem(sp, (pc >> 16) & 0xf, AccessMode.WORD);
               sp = sp - 2;
-              currentSegment.write(sp, pc & 0xffff, AccessMode.WORD);
+              writeMem(sp, pc & 0xffff, AccessMode.WORD);
               writeRegister(SP, sp);
               writeRegister(PC, dst);
               
@@ -1552,7 +2871,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
                      * "The operand address is the sum of the 20-bit CPU register
                      * content and the 20-bit index."
                      */
-                    dstAddress = currentSegment.read(pc, AccessMode.WORD, AccessType.READ);
+                    dstAddress = readMem(pc, AccessMode.WORD, AccessType.READ);
                     dstAddress += extDst;
                     dstAddress += rval;
                     dstAddress &= 0xfffff;
@@ -1564,7 +2883,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
                        * after the addition of the CPU register Rn and the signed
                        * 16-bit index."
                        */
-                      dstAddress = convertTwoComplement16(currentSegment.read(pc, AccessMode.WORD, AccessType.READ));
+                      dstAddress = convertTwoComplement16(readMem(pc, AccessMode.WORD, AccessType.READ));
                       dstAddress += rval;
                       dstAddress &= 0xffff;
                     } else {
@@ -1573,7 +2892,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
                        * "The operand may be located in memory in the range Rn +-32
                        * KB, because the index, X, is a signed 16-bit value"
                        */
-                      dstAddress = convertTwoComplement16(currentSegment.read(pc, AccessMode.WORD, AccessType.READ));
+                      dstAddress = convertTwoComplement16(readMem(pc, AccessMode.WORD, AccessType.READ));
                       dstAddress += rval;
                       dstAddress &= 0xfffff;
                     }
@@ -1595,7 +2914,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
                   if (dstRegister == PC) {
                       dstAddress = pc;
 
-                      dst = currentSegment.read(dstAddress, mode != AccessMode.BYTE ? AccessMode.WORD : AccessMode.BYTE, AccessType.READ);
+                      dst = readMem(dstAddress, mode != AccessMode.BYTE ? AccessMode.WORD : AccessMode.BYTE, AccessType.READ);
                       
                       dst += extDst;
                       pc += 2;
@@ -1627,7 +2946,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
 //                  System.out.println("*** Repeat " + repeats + " ZeroCarry: " + zeroCarry);
 //              }
           } else if (dst == -1) {
-              dst = currentSegment.read(dstAddress, mode, AccessType.READ);
+              dst = readMem(dstAddress, mode, AccessType.READ);
           }
           
           /* TODO: test add the loop here! */
@@ -1679,7 +2998,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
                       sp = readRegister(SP) - 2;
                       writeRegister(SP, sp);
                   }
-                  currentSegment.write(sp, dst, mode);
+                  writeMem(sp, dst, mode);
 
                   /* if REG or INDIRECT AUTOINC then add 2 cycles, otherwise 1 */
                   cycles += (ad == AM_REG || ad == AM_IND_AUTOINC) ? 2 : 1;
@@ -1692,7 +3011,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
 
                   //	memory[sp] = pc & 0xff;
                   //	memory[sp + 1] = pc >> 8;
-                  currentSegment.write(sp, pc, AccessMode.WORD);
+                  writeMem(sp, pc, AccessMode.WORD);
                   writeRegister(PC, dst);
 
                   /* Additional cycles: REG => 3, AM_IND_AUTO => 2, other => 1 */
@@ -1710,13 +3029,13 @@ public class MSP430Core extends Chip implements MSP430Constants {
                   // Put Top of stack to Status DstRegister (TOS -> SR)
                   servicedInterrupt = -1; /* needed before write to SR!!! */
                   sp = readRegister(SP);
-                  sr = currentSegment.read(sp, AccessMode.WORD, AccessType.READ);
+                  sr = readMem(sp, AccessMode.WORD, AccessType.READ);
                   writeRegister(SR, sr & 0x0fff);
                   sp = sp + 2;
                   //	writeRegister(SR, memory[sp++] + (memory[sp++] << 8));
                   // TOS -> PC
                   //	writeRegister(PC, memory[sp++] + (memory[sp++] << 8));
-                  writeRegister(PC, currentSegment.read(sp, AccessMode.WORD, AccessType.READ) | (sr & 0xf000) << 4);
+                  writeRegister(PC, readMem(sp, AccessMode.WORD, AccessType.READ) | (sr & 0xf000) << 4);
                   sp = sp + 2;
                   writeRegister(SP, sp);
                   write = false;
@@ -1850,7 +3169,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
 	     * "The operand address is the sum of the 20-bit CPU register
 	     * content and the 20-bit index."
 	     */
-	    srcAddress = currentSegment.read(pc, AccessMode.WORD, AccessType.READ);
+	    srcAddress = readMem(pc, AccessMode.WORD, AccessType.READ);
 	    srcAddress += extSrc;
 	    srcAddress += sval;
 	    srcAddress &= 0xfffff;
@@ -1862,7 +3181,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
 	       * after the addition of the CPU register Rn and the signed
 	       * 16-bit index."
 	       */
-	      srcAddress = convertTwoComplement16(currentSegment.read(pc, AccessMode.WORD, AccessType.READ));
+	      srcAddress = convertTwoComplement16(readMem(pc, AccessMode.WORD, AccessType.READ));
 	      srcAddress += sval;
 	      srcAddress &= 0xffff;
 	    } else {
@@ -1871,7 +3190,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
 	       * "The operand may be located in memory in the range Rn +-32
 	       * KB, because the index, X, is a signed 16-bit value"
 	       */
-	      srcAddress = convertTwoComplement16(currentSegment.read(pc, AccessMode.WORD, AccessType.READ));
+	      srcAddress = convertTwoComplement16(readMem(pc, AccessMode.WORD, AccessType.READ));
 	      srcAddress += sval;
 	      srcAddress &= 0xfffff;
 	    }
@@ -1891,10 +3210,10 @@ public class MSP430Core extends Chip implements MSP430Constants {
 		if (srcRegister == PC) {
 			/* PC is always handled as word */
 			if (mode == AccessMode.BYTE) {
-				src = currentSegment.read(pc, AccessMode.BYTE,
+				src = readMem(pc, AccessMode.BYTE,
 						AccessType.READ);
 			} else {
-				src = currentSegment.read(pc, AccessMode.WORD,
+				src = readMem(pc, AccessMode.WORD,
 						AccessType.READ);
 			}
 			src += extSrc;
@@ -1928,7 +3247,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
 
         if (dstRegister == 2) {
           /* absolute mode */
-          dstAddress = currentSegment.read(pc, AccessMode.WORD, AccessType.READ); //memory[pc] + (memory[pc + 1] << 8);
+          dstAddress = readMem(pc, AccessMode.WORD, AccessType.READ); //memory[pc] + (memory[pc + 1] << 8);
           dstAddress += extDst;
         } else {
           // CG here - probably not!???
@@ -1944,7 +3263,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
              * "The operand address is the sum of the 20-bit CPU register
              * content and the 20-bit index."
              */
-            dstAddress = currentSegment.read(pc, AccessMode.WORD, AccessType.READ);
+            dstAddress = readMem(pc, AccessMode.WORD, AccessType.READ);
             dstAddress += extDst;
             dstAddress += rval;
             dstAddress &= 0xfffff;
@@ -1956,7 +3275,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
                * after the addition of the CPU register Rn and the signed
                * 16-bit index."
                */
-              dstAddress = convertTwoComplement16(currentSegment.read(pc, AccessMode.WORD, AccessType.READ));
+              dstAddress = convertTwoComplement16(readMem(pc, AccessMode.WORD, AccessType.READ));
               dstAddress += rval;
               dstAddress &= 0xffff;
             } else {
@@ -1965,7 +3284,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
                * "The operand may be located in memory in the range Rn +-32
                * KB, because the index, X, is a signed 16-bit value"
                */
-              dstAddress = convertTwoComplement16(currentSegment.read(pc, AccessMode.WORD, AccessType.READ));
+              dstAddress = convertTwoComplement16(readMem(pc, AccessMode.WORD, AccessType.READ));
               dstAddress += rval;
               dstAddress &= 0xfffff;
             }
@@ -1973,7 +3292,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
         }
 
         if (op != MOV) {
-        	dst = currentSegment.read(dstAddress, mode, AccessType.READ);
+        	dst = readMem(dstAddress, mode, AccessType.READ);
         }
         pc += 2;
         incRegister(PC, 2);
@@ -1986,9 +3305,9 @@ public class MSP430Core extends Chip implements MSP430Constants {
 //            System.out.println("SrcAddress is: " + Utils.hex20(srcAddress));
 //        }
 //	srcAddress = srcAddress & 0xffff;
-        src = currentSegment.read(srcAddress, mode, AccessType.READ);
+        src = readMem(srcAddress, mode, AccessType.READ);
 
-//	src = currentSegment.read(srcAddress, word ? AccessMode.WORD : AccessMode.BYTE, AccessType.READ);
+//	src = readMem(srcAddress, word ? AccessMode.WORD : AccessMode.BYTE, AccessType.READ);
 
 	// 	  if (debug) {
 	// 	    System.out.println("Reading from " + getAddressAsString(srcAddress) +
@@ -2152,7 +3471,7 @@ public class MSP430Core extends Chip implements MSP430Constants {
       if (dstRegMode) {
 	writeRegister(dstRegister, dst);
       } else {
-        currentSegment.write(dstAddress, dst, mode);
+        writeMem(dstAddress, dst, mode);
       }
     }
     if (updateStatus) {

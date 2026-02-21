@@ -99,6 +99,11 @@ public class MSP430 extends MSP430Core {
   }
 
   private void run() throws EmulationException {
+      // Use block execution when not debugging, fall back to emulateOP when debugging
+      if (!debug && execCounter == null && trace == null) {
+          runFast();
+          return;
+      }
       while (!isStopping) {
 
       if (cycles > nextOut && !debug) {
@@ -146,6 +151,26 @@ public class MSP430 extends MSP430Core {
     isStopping = isBreaking = false;
   }
 
+  private void runFast() throws EmulationException {
+      while (!isStopping) {
+          if (cycles > nextOut) {
+              printCPUSpeed(reg[PC]);
+              nextOut = cycles + 20000007;
+          }
+
+          runBlock(-1);
+
+          if (cycles > nextSleep) {
+              try {
+                  Thread.sleep(100);
+              } catch (Exception e) {
+              }
+              nextSleep = cycles + (long)(rate * dcoFrq / 10);
+          }
+      }
+      isStopping = isBreaking = false;
+  }
+
   /* Use stepInstructions or stepMicros instead */
   @Deprecated public long step() throws EmulationException {
     return stepMicros(1, 1);
@@ -157,6 +182,11 @@ public class MSP430 extends MSP430Core {
     }
     setRunning(true);
     try {
+      // Fast path: use block execution when no debugging/tracing active
+      if (!debug && execCounter == null && trace == null) {
+          stepInstructionsFast(count);
+          return cycles;
+      }
     while (count > 0 && !isStopping) {
       int pc = emulateOP(-1);
       if (pc >= 0) {
@@ -183,13 +213,91 @@ public class MSP430 extends MSP430Core {
         }
       }
     }
-    } finally { 
+    } finally {
         setRunning(false);
     }
     isStopping = isBreaking = false;
     return cycles;
   }
-  
+
+  private void stepInstructionsFast(int count) throws EmulationException {
+      while (count > 0 && !isStopping) {
+          long startCycles = cycles;
+
+          // Interrupt processing or LPM: fall back to emulateOP for these
+          if ((interruptsEnabled && servicedInterrupt == -1 && interruptMax >= 0)
+              || cpuOff || isFlashBusy) {
+              int result = emulateOP(-1);
+              if (result >= 0) count--;
+              continue;
+          }
+
+          int pc = reg[PC];
+          int pcIdx = pc >> 1;
+
+          // Get the basic block at current PC (direct reg access)
+          BasicBlock block = getBasicBlock(pc);
+
+          // Try JIT-compiled block when enough instructions remaining
+          if (count >= block.length) {
+              CompiledBlock compiled = compiledBlockCache[pcIdx];
+              if (compiled != null) {
+                  int result = compiled.execute(this);
+                  cpuCycles += cycles - startCycles;
+                  if (result > 0) {
+                      count -= result;
+                      continue;
+                  }
+                  if (result == -2) return;
+                  if (result == -1) { count--; continue; }
+                  // result == 0: monitor guard, fall through to interpreter
+              } else if (blockExecCount[pcIdx] >= 0
+                      && ++blockExecCount[pcIdx] >= COMPILE_THRESHOLD) {
+                  compiled = BlockCompiler.compile(block, jitClassLoader);
+                  if (compiled != null) {
+                      compiledBlockCache[pcIdx] = compiled;
+                      int result = compiled.execute(this);
+                      cpuCycles += cycles - startCycles;
+                      if (result > 0) { count -= result; continue; }
+                      if (result == -2) return;
+                      if (result == -1) { count--; continue; }
+                      // result == 0: fall through
+                  } else {
+                      blockExecCount[pcIdx] = Integer.MIN_VALUE;
+                  }
+              }
+          }
+
+          for (int i = 0, len = block.length; i < len && count > 0; i++) {
+              DecodedInstruction di = block.instructions[i];
+              int instrPC = block.pcAddresses[i];
+
+              // Verify PC alignment - if previous instruction changed flow
+              if (i > 0 && reg[PC] != instrPC) {
+                  break;
+              }
+              reg[PC] = instrPC;
+
+              if (isStopping) break;
+
+              executeDecoded(di);
+              count--;
+
+              // Event processing
+              if (cycles >= nextEventCycles) {
+                  do { executeEvents(); } while (cycles >= nextEventCycles);
+              }
+
+              // If cpuOff was set (e.g., BIS to SR), stop block
+              if (cpuOff) break;
+          }
+
+          cpuCycles += cycles - startCycles;
+      }
+  }
+
+
+
   /* this represents the micros time that was "promised" last time */
   /* NOTE: this is a delta compared to "current micros" 
    */
@@ -252,8 +360,14 @@ public class MSP430 extends MSP430Core {
           " exec micros: " + executeMicros + " => Execute until cycles: " + maxCycles);*/
 
 
+    boolean useBlockExec = !debug && execCounter == null && trace == null;
     while (cycles < maxCycles || (cpuOff && (nextEventCycles < cycles))) {
-        int pc = emulateOP(maxCycles);
+        int pc;
+        if (useBlockExec) {
+            pc = runBlock(maxCycles);
+        } else {
+            pc = emulateOP(maxCycles);
+        }
         if (pc >= 0) {
             if (execCounter != null) {
                 execCounter[pc]++;
