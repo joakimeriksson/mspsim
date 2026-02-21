@@ -154,6 +154,34 @@
 
   <target name="test" depends="jar, test-cpu, test-timer"/>
 
+  <target name="benchmark" depends="jar" description="run performance benchmarks">
+    <java fork="true" classpath="${jarfile}"
+          classname="se.sics.mspsim.util.PerformanceBenchmark"
+          failonerror="true">
+      <jvmarg value="-server"/>
+      <arg line="${ARGS}"/>
+    </java>
+  </target>
+
+  <target name="benchmark-all" depends="jar" description="run all benchmarks including firmware">
+    <java fork="true" classpath="${jarfile}"
+          classname="se.sics.mspsim.util.PerformanceBenchmark"
+          failonerror="true">
+      <jvmarg value="-server"/>
+      <arg value="-firmware"/>
+      <arg value="firmware/sky/cputest.sky"/>
+      <arg line="${ARGS}"/>
+    </java>
+  </target>
+
+  <target name="test-correctness" depends="jar" description="run correctness tests">
+    <java fork="true" classpath="${jarfile}"
+          classname="se.sics.mspsim.util.CorrectnessTests"
+          failonerror="true">
+      <arg line="${ARGS}"/>
+    </java>
+  </target>
+
   <target name="clean" description="clean up" >
     <delete dir="${build}"/>
     <delete file="${jarfile}" />
